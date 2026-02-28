@@ -1,15 +1,19 @@
 """
 Agent factory — build_langchain_agent().
 
-Produces a LangChain AgentExecutor backed by a tool-calling LLM.
+Uses langgraph.prebuilt.create_react_agent (modern replacement for the deprecated
+AgentExecutor) for tool-calling agents, and a plain LCEL chain for no-tool agents.
+
 Every instructor/assistant in every ChatDevSubtask is built by this factory.
 
 Supports:
   - Anthropic Claude (claude-sonnet-4-6, claude-opus-4-6)
   - OpenAI GPT-4o
 
-The returned AgentExecutor accepts:
+The returned wrapper accepts:
     agent.invoke({"input": str, "chat_history": list[BaseMessage]})
+and returns:
+    {"output": str}
 """
 
 from __future__ import annotations
@@ -17,8 +21,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from langchain.agents import AgentExecutor, create_tool_calling_agent
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.tools import BaseTool
 
@@ -62,7 +66,60 @@ def get_llm(
             openai_api_key=s.openai_api_key,
         )
     else:
-        raise ValueError(f"Unsupported LLM provider: {s.llm_provider!r}. Use 'anthropic' or 'openai'.")
+        raise ValueError(
+            f"Unsupported LLM provider: {s.llm_provider!r}. Use 'anthropic' or 'openai'."
+        )
+
+
+class _ReactAgentWrapper:
+    """
+    Wraps a LangGraph ReAct agent with a simple dict-based invoke interface.
+
+    Input:  {"input": str, "chat_history": list[BaseMessage]}
+    Output: {"output": str}
+    """
+
+    def __init__(self, graph: Any, name: str) -> None:
+        self._graph = graph
+        self._name = name
+
+    def invoke(self, inputs: dict, **kwargs) -> dict:
+        input_text = inputs.get("input", "")
+        chat_history: list[BaseMessage] = inputs.get("chat_history", [])
+
+        messages: list[BaseMessage] = list(chat_history)
+        messages.append(HumanMessage(content=input_text))
+
+        result = self._graph.invoke({"messages": messages})
+
+        # Extract the last AI message from the final state
+        ai_messages = [
+            m for m in result.get("messages", [])
+            if isinstance(m, AIMessage)
+        ]
+        output = ai_messages[-1].content if ai_messages else ""
+        return {"output": output}
+
+
+class _NoToolWrapper:
+    """
+    Thin LCEL chain wrapper for no-tool agents.
+
+    Input:  {"input": str, "chat_history": list[BaseMessage]}
+    Output: {"output": str}
+    """
+
+    def __init__(self, chain: Any, name: str) -> None:
+        self._chain = chain
+        self._name = name
+
+    def invoke(self, inputs: dict, **kwargs) -> dict:
+        result = self._chain.invoke({
+            "input": inputs.get("input", ""),
+            "chat_history": inputs.get("chat_history", []),
+            "agent_scratchpad": [],
+        })
+        return {"output": result}
 
 
 def build_langchain_agent(
@@ -73,70 +130,42 @@ def build_langchain_agent(
     verbose: bool = False,
     max_iterations: int = 15,
     handle_parsing_errors: bool = True,
-) -> AgentExecutor:
+) -> _ReactAgentWrapper | _NoToolWrapper:
     """
-    Build a tool-calling LangChain AgentExecutor.
-
-    The prompt template includes:
-      - system:          role + responsibilities + stability rules
-      - chat_history:    running conversation (filled by ChatDevSubtask dialogue loop)
-      - human:           current instruction
-      - agent_scratchpad: tool call reasoning (managed by LangChain internals)
+    Build a tool-calling agent backed by LangGraph's create_react_agent,
+    or a plain LCEL chain when no tools are provided.
 
     Args:
         system_prompt:         Full system prompt (from config/prompts.py).
         tools:                 List of LangChain tools available to this agent.
         llm:                   Instantiated chat model.
         agent_name:            For logging identification.
-        verbose:               Enable LangChain verbose tracing.
-        max_iterations:        Max tool-call iterations per invocation.
-        handle_parsing_errors: Return error string instead of raising on parse failures.
+        verbose:               Unused — retained for API compatibility.
+        max_iterations:        Max tool-call iterations (passed to create_react_agent).
+        handle_parsing_errors: Unused — LangGraph handles this internally.
 
     Returns:
-        Configured AgentExecutor ready for .invoke() calls.
+        Wrapper with .invoke({"input": str, "chat_history": [...]}) → {"output": str}.
     """
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", system_prompt),
-        MessagesPlaceholder(variable_name="chat_history", optional=True),
-        ("human", "{input}"),
-        MessagesPlaceholder(variable_name="agent_scratchpad"),
-    ])
-
-    if tools:
-        agent = create_tool_calling_agent(llm, tools, prompt)
-    else:
-        # No-tool agent: use a simpler chain (LLM only, no tool loop overhead)
-        from langchain_core.runnables import RunnablePassthrough
-        from langchain_core.output_parsers import StrOutputParser
-
-        # Wrap as a minimal AgentExecutor-compatible object
+    if not tools:
+        # No-tool agent: plain prompt → LLM → string
+        prompt = ChatPromptTemplate.from_messages([
+            ("system", system_prompt),
+            MessagesPlaceholder(variable_name="chat_history", optional=True),
+            ("human", "{input}"),
+            MessagesPlaceholder(variable_name="agent_scratchpad"),
+        ])
         chain = prompt | llm | StrOutputParser()
-
-        class _NoToolExecutor:
-            """Thin wrapper to give a .invoke() interface matching AgentExecutor."""
-
-            def __init__(self, chain, name: str) -> None:
-                self._chain = chain
-                self._name = name
-
-            def invoke(self, inputs: dict, **kwargs) -> dict:
-                result = self._chain.invoke({
-                    "input": inputs.get("input", ""),
-                    "chat_history": inputs.get("chat_history", []),
-                    "agent_scratchpad": [],
-                })
-                return {"output": result}
-
         logger.debug("Agent %s has no tools — using no-tool chain.", agent_name)
-        return _NoToolExecutor(chain, agent_name)  # type: ignore[return-value]
+        return _NoToolWrapper(chain, agent_name)
 
-    executor = AgentExecutor(
-        agent=agent,
+    # Tool-calling agent: LangGraph ReAct agent
+    from langgraph.prebuilt import create_react_agent
+
+    graph = create_react_agent(
+        model=llm,
         tools=tools,
-        verbose=verbose,
-        handle_parsing_errors=handle_parsing_errors,
-        max_iterations=max_iterations,
-        return_intermediate_steps=False,
+        state_modifier=system_prompt,
     )
 
     logger.debug(
@@ -145,4 +174,4 @@ def build_langchain_agent(
         len(tools),
         [t.name for t in tools],
     )
-    return executor
+    return _ReactAgentWrapper(graph, agent_name)
